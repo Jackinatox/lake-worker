@@ -1,15 +1,120 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { PterodactylPrismaService } from 'src/core/pterodactyl-prisma.service';
 import { loggingTestProviders } from 'src/core/testing/logging.testing';
-import { PterodactylPortService } from './port.service';
+import { GAME_PORT_CONFIG } from './game-ports';
+import {
+  buildServerPortsRequest,
+  parsePanelError,
+  PRIMARY_PORT_NOTES,
+  PterodactylPortService,
+} from './port.service';
+
+describe('buildServerPortsRequest', () => {
+  it('maps a game with an env var port', () => {
+    expect(buildServerPortsRequest(GAME_PORT_CONFIG.satisfactory)).toEqual({
+      count: 2,
+      consecutive: false,
+      primary_notes: PRIMARY_PORT_NOTES,
+      ports: [
+        { notes: 'Satisfactory Reliable Port', env_variable: 'RELIABLE_PORT' },
+      ],
+    });
+  });
+
+  it('maps a game that needs consecutive ports', () => {
+    expect(buildServerPortsRequest(GAME_PORT_CONFIG.valheim)).toEqual({
+      count: 2,
+      consecutive: true,
+      primary_notes: PRIMARY_PORT_NOTES,
+      ports: [{ notes: 'Reliable Valheim port', env_variable: null }],
+    });
+  });
+
+  it('maps a single-port game', () => {
+    expect(buildServerPortsRequest(GAME_PORT_CONFIG.minecraft)).toEqual({
+      count: 1,
+      consecutive: false,
+      primary_notes: PRIMARY_PORT_NOTES,
+      ports: [],
+    });
+  });
+});
+
+describe('parsePanelError', () => {
+  it('reads the code and joins every detail', () => {
+    expect(
+      parsePanelError(
+        JSON.stringify({
+          errors: [
+            {
+              code: 'ValidationException',
+              detail: 'The count field is required.',
+            },
+            {
+              code: 'ValidationException',
+              detail: 'The ports field must be an array.',
+            },
+          ],
+        }),
+      ),
+    ).toEqual({
+      code: 'ValidationException',
+      detail: 'The count field is required.; The ports field must be an array.',
+    });
+  });
+
+  it('falls back to the raw body when it is not JSON', () => {
+    expect(parsePanelError('<html>Bad Gateway</html>')).toEqual({
+      detail: '<html>Bad Gateway</html>',
+    });
+  });
+});
 
 describe('PterodactylPortService', () => {
   let service: PterodactylPortService;
   const findUnique = jest.fn();
   const fetchMock = jest.fn();
 
+  const okResponse = {
+    ok: true,
+    json: () =>
+      Promise.resolve({
+        object: 'server_ports',
+        attributes: {
+          allocation_limit: 2,
+          allocations: [
+            {
+              id: 1,
+              ip: '10.0.0.1',
+              ip_alias: null,
+              port: 7777,
+              notes: PRIMARY_PORT_NOTES,
+              is_default: true,
+            },
+            {
+              id: 2,
+              ip: '10.0.0.1',
+              ip_alias: null,
+              port: 8888,
+              notes: 'Satisfactory Reliable Port',
+              is_default: false,
+            },
+          ],
+          environment: { RELIABLE_PORT: '8888' },
+        },
+      }),
+  };
+
+  const errorResponse = (status: number) => ({
+    ok: false,
+    status,
+    statusText: 'Error',
+    text: () => Promise.resolve('{"errors":[]}'),
+  });
+
   beforeEach(async () => {
-    findUnique.mockReset();
+    jest.useFakeTimers();
+    findUnique.mockReset().mockResolvedValue({ id: 42 });
     fetchMock.mockReset();
     global.fetch = fetchMock as unknown as typeof fetch;
 
@@ -27,72 +132,89 @@ describe('PterodactylPortService', () => {
     service = module.get<PterodactylPortService>(PterodactylPortService);
   });
 
-  it('should be defined', () => {
-    expect(service).toBeDefined();
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
-  describe('ensureAllocationLimit', () => {
-    const panelServer = {
-      id: 42,
-      allocation_id: 7,
-      memory: 4096,
-      swap: 512,
-      disk: 10240,
-      io: 500,
-      cpu: 200,
-      threads: null,
-      oom_disabled: 1,
-      allocation_limit: 1,
-      database_limit: 0,
-      backup_limit: 3,
-    };
+  it('configures the ports with one Application API call', async () => {
+    fetchMock.mockResolvedValue(okResponse);
 
-    it('raises a limit below the minimum and keeps the rest of the build', async () => {
-      findUnique.mockResolvedValue(panelServer);
-      fetchMock.mockResolvedValue({ ok: true });
+    const result = await service.correctPorts('abcd1234', 'satisfactory');
 
-      await service.ensureAllocationLimit('abcd1234', 2);
+    expect(findUnique).toHaveBeenCalledWith({
+      where: { uuidShort: 'abcd1234' },
+      select: { id: true },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toMatch(/\/api\/application\/servers\/42\/ports$/);
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual(
+      buildServerPortsRequest(GAME_PORT_CONFIG.satisfactory),
+    );
+    expect(result).toEqual({
+      success: true,
+      allocations: 2,
+      portsConfigured: ['RELIABLE_PORT=8888'],
+      attemptsMade: 1,
+    });
+  });
 
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-      expect(url).toMatch(/\/api\/application\/servers\/42\/build$/);
-      expect(init.method).toBe('PATCH');
-      expect(JSON.parse(init.body as string)).toEqual({
-        allocation: 7,
-        memory: 4096,
-        swap: 512,
-        disk: 10240,
-        io: 500,
-        cpu: 200,
-        threads: null,
-        oom_disabled: true,
-        feature_limits: { allocations: 2, databases: 0, backups: 3 },
-      });
+  it('does not retry when the panel rejects the request', async () => {
+    fetchMock.mockResolvedValue(errorResponse(400));
+
+    const result = await service.correctPorts('abcd1234', 'satisfactory');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/Failed to configure ports: 400/);
+  });
+
+  it('reports a node out of ports with the panel message and does not retry', async () => {
+    const detail =
+      'Node "de-fra-1" (id 3) has 0 free ports on 10.0.0.1, but server abcd1234 needs 1 more to reach 2.';
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 503,
+      statusText: 'Service Unavailable',
+      text: () =>
+        Promise.resolve(
+          JSON.stringify({
+            errors: [
+              { code: 'NoFreePortsAvailableException', status: '503', detail },
+            ],
+          }),
+        ),
     });
 
-    it('never lowers a limit', async () => {
-      findUnique.mockResolvedValue({ ...panelServer, allocation_limit: 5 });
-      await service.ensureAllocationLimit('abcd1234', 2);
-      expect(fetchMock).not.toHaveBeenCalled();
-    });
+    const result = await service.correctPorts('abcd1234', 'satisfactory');
 
-    it('leaves an unlimited (null) limit alone', async () => {
-      findUnique.mockResolvedValue({ ...panelServer, allocation_limit: null });
-      await service.ensureAllocationLimit('abcd1234', 2);
-      expect(fetchMock).not.toHaveBeenCalled();
-    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe(
+      `Failed to configure ports: 503 NoFreePortsAvailableException - ${detail}`,
+    );
+  });
 
-    it('throws when the panel rejects the change', async () => {
-      findUnique.mockResolvedValue(panelServer);
-      fetchMock.mockResolvedValue({
-        ok: false,
-        status: 422,
-        statusText: 'Unprocessable',
-        text: () => Promise.resolve('bad'),
-      });
-      await expect(
-        service.ensureAllocationLimit('abcd1234', 2),
-      ).rejects.toThrow(/Failed to raise allocation limit/);
-    });
+  it('does not call the panel when the server is unknown', async () => {
+    findUnique.mockResolvedValue(null);
+
+    const result = await service.correctPorts('abcd1234', 'satisfactory');
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+  });
+
+  it('retries server errors', async () => {
+    fetchMock
+      .mockResolvedValueOnce(errorResponse(500))
+      .mockResolvedValueOnce(okResponse);
+
+    const pending = service.correctPorts('abcd1234', 'satisfactory');
+    await jest.runAllTimersAsync();
+    const result = await pending;
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ success: true, attemptsMade: 2 });
   });
 });

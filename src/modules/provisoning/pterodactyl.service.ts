@@ -134,11 +134,7 @@ export class PterodactylService {
       }
       await job.updateProgress(60);
 
-      await this.ports.correctPorts(
-        ptIdentifier,
-        order.creationGameData.slug,
-        order.user,
-      );
+      await this.ports.correctPorts(ptIdentifier, order.creationGameData.slug);
 
       await job.updateProgress(70);
 

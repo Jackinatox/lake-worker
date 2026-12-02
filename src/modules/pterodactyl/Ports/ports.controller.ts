@@ -54,7 +54,6 @@ export class PortsController {
             const result = await this.portService.correctPorts(
               reassignPorts.ptServerId,
               server.gameData.slug,
-              server.user,
             );
 
             if (result.error) {

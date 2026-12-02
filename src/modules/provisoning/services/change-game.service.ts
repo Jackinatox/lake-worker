@@ -7,7 +7,7 @@ import {
 import { PrismaService } from 'src/core/prisma.service';
 import { LogContextService } from 'src/core/log-context.service';
 import { LoggerService } from 'src/core/logger.service';
-import { LogType, User } from 'src/generated/prisma/client';
+import { LogType } from 'src/generated/prisma/client';
 import { EnvironmentService } from '../../pterodactyl/Environment/environment.service';
 import { PterodactylPortService } from '../../pterodactyl/Ports/port.service';
 import { InstallationService } from '../../pterodactyl/Installation/installation.service';
@@ -108,7 +108,6 @@ export class ChangeGameService {
           gameServerId: gameServer.id,
           ptServerId: gameServer.ptServerId,
           ptAdminId: gameServer.ptAdminId,
-          user: gameServer.user,
           ptKey: gameServer.user.ptKey,
         };
 
@@ -136,7 +135,6 @@ export class ChangeGameService {
     gameServerId,
     ptServerId,
     ptAdminId,
-    user,
     ptKey,
     newGameData,
     gameSlug,
@@ -146,7 +144,6 @@ export class ChangeGameService {
     gameServerId: string;
     ptServerId: string;
     ptAdminId: number;
-    user: User;
     ptKey: string;
     newGameData: { id: number; name: string; slug: string };
     gameSlug: string;
@@ -168,7 +165,7 @@ export class ChangeGameService {
       await this.delay(2000);
 
       // 4. Correct ports for the new game
-      await this.ports.correctPorts(ptServerId, newGameData.slug, user);
+      await this.ports.correctPorts(ptServerId, newGameData.slug);
 
       await this.delay(1000);
 
